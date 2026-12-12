@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep the picker catalog separate for profiles sharing a process. A lookup for another account
+  no longer disables the configured account's fallback on subsequent picker reads.
+- Keep newly discovered models in memory if a snapshot write fails, so a previous catalog cannot
+  restore removed models in that process. Preserve usable live ids in partially malformed responses.
 - The in-process model picker retains the last valid Muse catalog for the same login for up to
   one hour when an unrelated `auth.json` write invalidates Hermes' cache
   ([#23](https://github.com/TheStreamCode/hermes-muse-code/issues/23)).

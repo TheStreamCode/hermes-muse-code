@@ -1,4 +1,4 @@
-"""Offline regression check for #23. Run with the Hermes 1.0.2 Python environment."""
+"""Offline regression check for #23. Run with the Hermes 1.0.2 or 1.0.3 Python environment."""
 
 import importlib.util
 import io
@@ -11,10 +11,13 @@ from unittest.mock import patch
 
 
 def check_picker(home):
+    from agent.runtime_scope import bind_profile_scope
+    from agent.secret_scope import reset_multiplex_context, set_multiplex_context
     from hermes_cli import model_switch_providers as picker
     from hermes_cli import models
     from hermes_cli.plugin_host_child import describe_profile
     from hermes_cli.plugin_host_wire import decode
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     (home / "muse-code-sub.json").write_text(json.dumps({"apiKey": "fixture"}))
     path = Path(__file__).resolve().parents[1] / "__init__.py"
@@ -30,9 +33,11 @@ def check_picker(home):
         "muse-wonder-full-1.0", "muse-wonder-full-1.0-contributor",
         "assetgen-nano-1.0", "assetgen-pro-1.0",
     ]
-    rows = [{"id": name} for name in live]
-    rows.extend([{"id": "sam-test"}, {"id": "assetgen-test", "type": "image_generation"}])
-    response = io.BytesIO(json.dumps({"data": rows}).encode())
+
+    def response(ids):
+        rows = [{"id": name} for name in ids]
+        rows.extend([{"id": "sam-test"}, {"id": "assetgen-test", "type": "image_generation"}])
+        return io.BytesIO(json.dumps({"data": rows}).encode())
 
     def pick():
         curated = picker._build_curated_lists("", "", "", non_blocking=True)
@@ -45,7 +50,7 @@ def check_picker(home):
         patch.object(models, "get_curated_nous_model_ids", return_value=[]),
         patch.object(models, "fetch_ollama_cloud_models", return_value=[]),
         patch.object(models, "_api_key_credentials", return_value=("fixture", profile.base_url)),
-        patch("hermes_cli.urllib_security.open_credentialed_url", return_value=response) as probe,
+        patch("hermes_cli.urllib_security.open_credentialed_url", return_value=response(live)) as probe,
         patch.object(models, "_spawn_swr_refresh") as refresh,
     ):
         assert models.cached_provider_model_ids(profile.name, force_refresh=True) == live
@@ -60,20 +65,71 @@ def check_picker(home):
         assert after == before, set(before) - set(after)
         # A host snapshot is shared across logins. Only the static field may cross.
         assert decode(describe_profile(profile)["fields"]["fallback_models"]) == list(cold)
+        other = home / "profiles" / "other"
+        other.mkdir(parents=True, exist_ok=True)
+        (other / "muse-code-sub.json").write_text(json.dumps({"apiKey": "second"}))
+        token = set_hermes_home_override(other)
+        try:
+            assert profile.fallback_models == cold
+            probe.side_effect = TimeoutError
+            assert models.probe_profile_catalog(profile.name, profile, "second", profile.base_url) == list(cold)
+            probe.side_effect = None
+        finally:
+            reset_hermes_home_override(token)
+        with bind_profile_scope(other, hydrate_secrets=False):
+            assert profile.fallback_models == cold
+            probe.return_value = response(["muse-secondary"])
+            assert models.probe_profile_catalog(profile.name, profile, "second", profile.base_url) == [
+                "muse-secondary"
+            ]
+            assert profile.fallback_models == ("muse-secondary",)
+        assert pick() == live
+        with bind_profile_scope(other, hydrate_secrets=False):
+            assert profile.fallback_models == ("muse-secondary",)
+        token = set_multiplex_context(True)
+        try:
+            with bind_profile_scope(home, hydrate_secrets=False):
+                assert list(profile.fallback_models) == live
+        finally:
+            reset_multiplex_context(token)
+        print("Profile switch: launch -> isolated -> launch -> isolated")
         probe.side_effect = TimeoutError
         assert models.probe_profile_catalog(profile.name, profile, "fixture", profile.base_url) == live
         probe.side_effect = None
-        probe.return_value = io.BytesIO(b'{"data":[{"id":"muse-spark-1.3"}]}')
+        probe.return_value = response(["muse-spark-1.3"])
+        with patch.object(Path, "replace", side_effect=PermissionError):
+            reduced = models.probe_profile_catalog(profile.name, profile, "fixture", profile.base_url)
+        assert reduced == ["muse-spark-1.3"]
+        assert pick() == reduced
+        probe.return_value = response(reduced)
         assert models.cached_provider_model_ids(profile.name, force_refresh=True) == ["muse-spark-1.3"]
         assert pick() == ["muse-spark-1.3"]
         # A caller-supplied credential must not inherit the configured login's catalog.
-        probe.return_value = io.BytesIO(b'{"data":[{"id":"muse-ember-1.1"}]}')
+        probe.return_value = response(["muse-ember-1.1"])
         assert models.probe_profile_catalog(profile.name, profile, "fixture", profile.base_url) == [
             "muse-ember-1.1"
         ]
-        probe.return_value = io.BytesIO(b'{"data":[{"id":"muse-spark-1.3"}]}')
+        probe.return_value = response(["muse-spark-1.3"])
         foreign = models.probe_profile_catalog(profile.name, profile, "other", profile.base_url)
         assert foreign == list(cold)
+        assert profile.fallback_models == ("muse-ember-1.1",)
+        probe.return_value = response(["muse-spark-1.3"])
+        foreign = models.probe_profile_catalog(profile.name, profile, "other", "https://other.invalid/v1")
+        assert foreign == list(cold)
+        assert profile.fallback_models == ("muse-ember-1.1",)
+        probe.side_effect = TimeoutError
+        missed = models.probe_profile_catalog(profile.name, profile, "other", profile.base_url)
+        assert "muse-ember-1.1" not in (missed or [])
+        assert profile.fallback_models == ("muse-ember-1.1",)
+        probe.side_effect = None
+        probe.return_value = response(["muse-relayed"])
+        with patch.object(models, "_configured_relay_base_url", return_value="https://relay.invalid/v1"):
+            assert models.provider_model_ids(profile.name) == ["muse-relayed"]
+        assert profile.fallback_models == ("muse-ember-1.1",)
+        probe.return_value = response(["muse-valid", "bad\nid"])
+        partial = models.probe_profile_catalog(profile.name, profile, "fixture", profile.base_url)
+        assert partial == ["muse-valid"]
+        assert profile.fallback_models == ("muse-ember-1.1",)
 
 
 if __name__ == "__main__":

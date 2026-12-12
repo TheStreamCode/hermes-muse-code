@@ -113,14 +113,21 @@ extends that consent to those calls too. Pick the plain id when you want the sta
 
 ### Model catalog cache
 
-The plugin appends `.models.json` to the login cache path (by default
-`$HERMES_HOME/muse-code-sub.json.models.json`). This separate file contains model ids, a timestamp
-and an integrity tag tied to the active key. It contains no key, email or account id. The plugin
-ignores the file after a key change, when no key is available, or after one hour. Expiry does not
-delete the file. You can delete it at any time without signing out.
+The default snapshot is `$HERMES_HOME/muse-code-sub.json.models.json`. For the launch profile,
+the plugin appends `.models.json` to the login cache path. A secondary profile served by the
+same process keeps its snapshot in its own Hermes home. If Hermes cannot identify the active
+profile, the picker uses the static list.
 
-Each successful, non-empty discovery replaces the snapshot. A failed refresh does not extend its
-lifetime. The snapshot only affects the picker; the service determines model access.
+The file contains model ids, a timestamp and an integrity tag tied to the active key. It contains
+no key, email or account id. A key change, logout or one hour of age makes a snapshot unusable.
+Expiry does not delete the file. You can delete it without signing out.
+
+A complete, non-empty discovery replaces the snapshot. If the file cannot be replaced, the
+running process keeps the new list in memory for up to one hour. Other processes can still
+see the previous file until it expires or a refresh succeeds. If Hermes passes the plugin a
+list with malformed ids, the picker keeps usable live models without replacing the snapshot.
+Hermes discards rows without an `id` before the plugin sees them. A failed refresh does not
+extend the snapshot's lifetime. The service determines model access.
 
 ## Troubleshooting
 
@@ -129,7 +136,7 @@ lifetime. The snapshot only affects the picker; the service determines model acc
 Use **Refresh models** once after updating the plugin or switching accounts to populate the
 snapshot. A write to Hermes' `auth.json` can invalidate its catalog even when the Muse login
 has not changed. The in-process picker reads the snapshot locally without waiting for a probe.
-With `plugins.isolation: host`, Hermes 1.0.2 copies the static fallback at plugin discovery.
+With `plugins.isolation: host`, Hermes 1.0.2 and 1.0.3 copy the static fallback at plugin discovery.
 That picker can still show only the seven standard models until Hermes refreshes its catalog.
 
 ### The provider shows as unconfigured
@@ -212,8 +219,9 @@ The hermetic unit suite stubs Hermes imports and mocks network calls, so no Meta
 needed. CI runs the unit suite on Python 3.11, the local plugin validator, and `ruff`. The
 plugin stays stdlib-only; do not add third-party runtime dependencies.
 
-With the Hermes Agent 1.0.2 Python environment, run `python tests/check_hermes_picker.py` for
-the offline picker regression check. It uses a temporary Hermes home and a synthetic catalog.
+With the Hermes Agent 1.0.2 or 1.0.3 Python environment, run `python tests/check_hermes_picker.py`
+to check profile switching, catalog invalidation and write failures offline. The check uses
+temporary Hermes homes and synthetic catalogs.
 
 ## Support
 

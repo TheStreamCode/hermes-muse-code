@@ -7,20 +7,33 @@ import re
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 
 _TTL = 3600  # Match Hermes' fresh catalog window.
 _MAX_BYTES = 64 * 1024
-_MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,255}")
+_CACHE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,255}")
 _NON_CHAT_PREFIXES = ("sam-", "muse-image-", "muse-voice-")
+# Only failed writes need a memory fallback. Keep signed snapshots, never keys.
+_pending: dict[Path, tuple[dict, ...]] = {}
+_lock = Lock()
 
 
-def chat_ids(models: list[str]) -> list[str]:
-    """Reject malformed snapshots as a whole; never replace a good one with a partial list."""
-    if not isinstance(models, list) or not all(
-        isinstance(m, str) and _MODEL_ID.fullmatch(m) for m in models
-    ):
+def chat_ids(models: object) -> list[str]:
+    """Keep usable live rows even when the response is unsuitable for storage."""
+    if not isinstance(models, list):
         return []
-    return list(dict.fromkeys(m for m in models if not m.startswith(_NON_CHAT_PREFIXES)))
+    usable = (
+        m for m in models
+        if isinstance(m, str) and m and m[0].isalnum() and m.isprintable() and " " not in m
+        and not m.startswith(_NON_CHAT_PREFIXES)
+    )
+    return list(dict.fromkeys(usable))
+
+
+def cacheable(models: object) -> bool:
+    return isinstance(models, list) and all(
+        isinstance(m, str) and _CACHE_ID.fullmatch(m) for m in models
+    )
 
 
 def _tag(key: str, snapshot: dict) -> str:
@@ -30,37 +43,51 @@ def _tag(key: str, snapshot: dict) -> str:
     return hmac.digest(key.encode(), b"muse-code:catalog:v1\0" + payload, "sha256").hex()
 
 
-def load(path: Path, key: str) -> tuple[str, ...]:
-    if not key:
-        return ()
+def _read(path: Path) -> dict:
     try:
         with path.open("rb") as stream:
             data = stream.read(_MAX_BYTES + 1)
         if len(data) > _MAX_BYTES:
-            return ()
+            return {}
         snapshot = json.loads(data)
-        if not isinstance(snapshot, dict):
-            return ()
-        tag = snapshot.pop("tag", None)
-        if not isinstance(tag, str) or not hmac.compare_digest(tag, _tag(key, snapshot)):
-            return ()
-        saved = snapshot.get("saved")
-        if not isinstance(saved, int) or not 0 <= time.time() - saved < _TTL:
-            return ()
-        return tuple(chat_ids(snapshot.get("models", [])))
-    except (OSError, ValueError, TypeError, RecursionError):
+        return snapshot if isinstance(snapshot, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _valid(snapshot: dict, key: str) -> bool:
+    saved = snapshot.get("saved")
+    now = time.time()
+    if not isinstance(saved, (int, float)) or not now - _TTL < saved <= now:
+        return False
+    if not cacheable(snapshot.get("models")):
+        return False
+    fields = snapshot.copy()
+    tag = fields.pop("tag", None)
+    if not isinstance(tag, str) or not tag.isascii():
+        return False
+    try:
+        return hmac.compare_digest(tag, _tag(key, fields))
+    except RecursionError:
+        return False
+
+
+def load(path: Path, key: str) -> tuple[str, ...]:
+    if not key:
         return ()
+    # Hermes prepends the fallback to a live response. If replacement failed,
+    # an older file must not add models that the new response just removed.
+    with _lock:
+        pending = _pending.get(path, ())
+    snapshots = (*pending, _read(path))
+    latest = max((s for s in snapshots if _valid(s, key)), key=lambda s: s["saved"], default={})
+    return tuple(chat_ids(latest.get("models", [])))
 
 
-def save(path: Path, key: str, models: list[str]) -> None:
-    """Replace one complete snapshot at a time, including on Windows."""
-    if not key or not models:
-        return
-    snapshot = {"saved": int(time.time()), "models": models}
-    snapshot["tag"] = _tag(key, snapshot)
+def _replace(path: Path, snapshot: dict) -> bool:
     data = json.dumps(snapshot).encode()
     if len(data) > _MAX_BYTES:
-        return
+        return False
     try:
         stream = NamedTemporaryFile(dir=path.parent, delete=False)
         temp = Path(stream.name)
@@ -72,3 +99,28 @@ def save(path: Path, key: str, models: list[str]) -> None:
             temp.unlink(missing_ok=True)
     except OSError as exc:
         logging.getLogger(__name__).debug("Cannot save model catalog (%s)", type(exc).__name__)
+        return False
+    return True
+
+
+def save(path: Path, key: str, models: list[str]) -> None:
+    """Keep the latest complete catalog per login, even on a read-only home."""
+    if not key or not models or not cacheable(models):
+        return
+    snapshot = {"saved": time.time(), "models": list(models)}
+    snapshot["tag"] = _tag(key, snapshot)
+    persisted = _replace(path, snapshot)
+    with _lock:
+        # A login switch can reuse the same path. Replace only this login's
+        # pending entry and expire old entries without retaining an account id.
+        now = time.time()
+        remaining = tuple(
+            s for s in _pending.get(path, ())
+            if now - _TTL < s["saved"] <= now and not _valid(s, key)
+        )
+        if not persisted:
+            remaining += (snapshot,)
+        if remaining:
+            _pending[path] = remaining
+        else:
+            _pending.pop(path, None)

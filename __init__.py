@@ -24,11 +24,15 @@ The Hermes imports are guarded: outside the Hermes runtime (pytest
 collection, linters) the module stays importable and registers nothing.
 """
 
+import asyncio
 import json
 import logging
 import os
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import get_ident
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -44,10 +48,6 @@ DEFAULT_BASE_URL = "https://api.meta.ai/v1"
 # agent/client_lifecycle.py); there is no provider callback for a raw key.
 # Only values written here are touched on refresh; an explicit user value wins.
 _ENV_KEY_OWNED: str | None = None
-
-# Hermes merges fallback_models immediately after a probe. A caller using a
-# different login or endpoint must not inherit the configured account's ids.
-_FOREIGN_PROBE = ContextVar("muse_foreign_probe", default=False)
 
 try:
     from providers import register_provider
@@ -125,14 +125,77 @@ def _explicit_env_key() -> str:
     return (value or "").strip()
 
 
-def _catalog_target() -> tuple[Path, str]:
-    """Resolve the current login without refreshing the environment on a picker read."""
+@dataclass(frozen=True)
+class _CatalogTarget:
+    path: Path
+    key: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _PickerMerge:
+    """One fallback read for Hermes' synchronous merge, never inherited by a child task."""
+
+    path: Path
+    models: tuple[str, ...]
+    owner: tuple[int, int]
+
+
+_MERGE_FALLBACK: ContextVar[_PickerMerge | None] = ContextVar("muse_merge", default=None)
+
+
+def _picker_owner() -> tuple[int, int]:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:  # No running event loop in a synchronous picker.
+        task = None
+    return get_ident(), id(task)
+
+
+def _catalog_target(*, refresh: bool = False) -> _CatalogTarget | None:
+    """Resolve the active profile; picker reads never change the process environment."""
+    try:
+        from agent import secret_scope
+    except ImportError:
+        return None  # We cannot establish which home this process is serving.
+
+    if secret_scope.serves_routed_profile():
+        # A routed request must never inherit the launch profile's paths or
+        # environment. A bare home override has no trusted login binding.
+        home = secret_scope.current_secret_scope_home()
+        scope = secret_scope.current_secret_scope()
+        if scope is None:
+            return None
+        if home:
+            login = Path(home) / (scope.get(CREDENTIALS_ENV_VAR) or CREDENTIALS_FILENAME)
+            key = (scope.get(ENV_VAR) or "").strip() or read_cached_key(str(login))
+            return _CatalogTarget(Path(home) / (CREDENTIALS_FILENAME + ".models.json"), key)
+        # Multiplexed launch scopes are unstamped. Require positive confirmation
+        # that there is no secondary home before using the launch directory.
+        is_foreign = getattr(secret_scope, "override_names_routed_home", None)
+        if is_foreign is None or is_foreign():
+            return None
+    elif refresh:
+        _ensure_subscription_key()
     path = default_credentials_path()
     key = _explicit_env_key()
     if not key or key == _ENV_KEY_OWNED:
         # A long-lived process can still have our old export after logout or a switch.
         key = read_cached_key(path)
-    return Path(path + ".models.json"), key
+    return _CatalogTarget(Path(path + ".models.json"), key)
+
+
+def _catalog_endpoint(url: str) -> tuple | None:
+    """Compare origins and case-sensitive paths without rewriting outgoing URLs."""
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.hostname or parts.username is not None or parts.query or parts.fragment:
+        return None
+    if port is None:
+        port = {"https": 443, "http": 80}.get(parts.scheme)
+    return parts.scheme, parts.hostname, port, parts.path.rstrip("/")
 
 
 def _adapter_base_url() -> str:
@@ -270,9 +333,15 @@ if _HERMES_AVAILABLE:
             # Desktop reads this field without calling fetch_models on a cache
             # miss. Re-read it so another process's refresh is visible too.
             cold = vars(self)["fallback_models"]
-            if _FOREIGN_PROBE.get():
+            target = _catalog_target()
+            override = _MERGE_FALLBACK.get()
+            if override is not None:
+                _MERGE_FALLBACK.set(None)
+                if target and target.path == override.path and override.owner == _picker_owner():
+                    return override.models
+            if not target:
                 return cold
-            return model_catalog.load(*_catalog_target()) or cold
+            return model_catalog.load(target.path, target.key) or cold
 
         @fallback_models.setter
         def fallback_models(self, models: tuple[str, ...]) -> None:
@@ -321,23 +390,39 @@ if _HERMES_AVAILABLE:
             base_url: str | None = None,
             timeout: float = 8.0,
         ) -> list[str] | None:
-            _ensure_subscription_key()
-            path, key = _catalog_target()
-            native = not base_url or base_url in (self.base_url, DEFAULT_BASE_URL)
-            _FOREIGN_PROBE.set(not (native and key and key == api_key))
+            target = _catalog_target(refresh=True)
+            endpoint = _catalog_endpoint((base_url or "").strip() or self.base_url)
+            native = endpoint is not None and endpoint in (
+                _catalog_endpoint(self.base_url), _catalog_endpoint(DEFAULT_BASE_URL)
+            )
+            # A different login can also be probed during setup at a custom URL.
+            # Mask the local catalog even if the underlying probe raises. An empty
+            # tuple stops Hermes from doing a second fallback lookup on a miss.
+            foreign = target and target.key and api_key and api_key != target.key
+            _MERGE_FALLBACK.set(_PickerMerge(target.path, (), _picker_owner()) if foreign else None)
             # Discovery is a GET, which the adapter relays untouched, and Meta
             # serves /v1/models directly (verified with a subscription key), so
             # it does not need the loopback hop or a port binding.
             live = super().fetch_models(
                 api_key=api_key, base_url=base_url, timeout=timeout
             )
-            if live is None:
-                return None
-            models = model_catalog.chat_ids(live)
-            if models and not _FOREIGN_PROBE.get():
-                if (path, key) != _catalog_target():
-                    return None  # The login changed while the request was in flight.
-                model_catalog.save(path, key, models)
+            if target != _catalog_target():
+                _MERGE_FALLBACK.set(None)
+                return None  # The login or profile changed during discovery.
+            models = model_catalog.chat_ids(live) if live is not None else None
+            if not target or not target.key or not api_key or not models:
+                return models
+            if foreign:
+                fallback = vars(self)["fallback_models"]
+                _MERGE_FALLBACK.set(_PickerMerge(target.path, fallback, _picker_owner()))
+            elif native:
+                # Hermes uses relay results directly, without a fallback merge.
+                if model_catalog.cacheable(live):
+                    model_catalog.save(target.path, target.key, models)
+                else:
+                    # Preserve the last complete snapshot for later reads, but
+                    # don't prepend its stale ids to this partial response.
+                    _MERGE_FALLBACK.set(_PickerMerge(target.path, (), _picker_owner()))
             return models
 
         def build_api_kwargs_extras(

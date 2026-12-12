@@ -622,6 +622,26 @@ def test_relay_without_merge_leaves_local_fallback_alone(catalog, endpoint):
     assert profile.fallback_models == ("muse-local",)
 
 
+@pytest.mark.parametrize("rows", [["muse-relayed"], [], None])
+def test_foreign_endpoint_masks_local_models_only_during_setup_merge(catalog, rows):
+    profile = catalog.profile
+    cold = profile.fallback_models
+    _discover(profile, ["muse-local"])
+
+    def probe():
+        return _discover(profile, rows, key="fixture-b", base_url="https://other.invalid/v1")
+
+    # Setup holds the result while looking up the fallback to merge with it.
+    live = probe()
+    assert profile.fallback_models == (cold if rows else ())
+    assert list(live or []) == (rows or [])
+    assert profile.fallback_models == ("muse-local",)
+
+    # Relay discovery copies the ids and returns without looking up a fallback.
+    assert list(probe() or []) == (rows or [])
+    assert profile.fallback_models == ("muse-local",)
+
+
 def test_parallel_pickers_keep_their_own_merge(catalog):
     profile = catalog.profile
     cold = profile.fallback_models

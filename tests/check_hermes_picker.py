@@ -65,6 +65,31 @@ def check_picker(home):
         assert after == before, set(before) - set(after)
         # A host snapshot is shared across logins. Only the static field may cross.
         assert decode(describe_profile(profile)["fields"]["fallback_models"]) == list(cold)
+        # A configured relay consumes the response directly, unlike setup's
+        # probe_profile_catalog, even when both pass the same URL and login.
+        relay = "https://other.invalid/v1"
+        snapshot = home / "muse-code-sub.json.models.json"
+        saved = snapshot.read_bytes()
+        for error in (None, TimeoutError):
+            probe.reset_mock()
+            probe.side_effect = error
+            probe.return_value = response(["muse-relayed"])
+            with (
+                patch.object(models, "_configured_relay_base_url", return_value=relay),
+                patch.object(models, "_api_key_credentials", return_value=("other", relay)),
+            ):
+                relayed = models.provider_model_ids(profile.name)
+            probe.side_effect = None
+            if error is None:
+                assert relayed == ["muse-relayed"]
+            else:
+                assert "muse-ember-1.1" not in relayed
+            assert snapshot.read_bytes() == saved
+            first, second = pick(), pick()
+            probe.assert_called_once()
+            case = "timeout" if error else "success"
+            print(f"Foreign relay ({case}): {len(live)} -> {len(first)} -> {len(second)}")
+            assert first == second == live
         other = home / "profiles" / "other"
         other.mkdir(parents=True, exist_ok=True)
         (other / "muse-code-sub.json").write_text(json.dumps({"apiKey": "second"}))
@@ -114,10 +139,13 @@ def check_picker(home):
         assert foreign == list(cold)
         assert profile.fallback_models == ("muse-ember-1.1",)
         probe.return_value = response(["muse-spark-1.3"])
-        foreign = models.probe_profile_catalog(profile.name, profile, "other", "https://other.invalid/v1")
+        foreign = models.probe_profile_catalog(profile.name, profile, "other", relay)
         assert foreign == list(cold)
         assert profile.fallback_models == ("muse-ember-1.1",)
         probe.side_effect = TimeoutError
+        missed = models.probe_profile_catalog(profile.name, profile, "other", relay)
+        assert "muse-ember-1.1" not in (missed or [])
+        assert profile.fallback_models == ("muse-ember-1.1",)
         missed = models.probe_profile_catalog(profile.name, profile, "other", profile.base_url)
         assert "muse-ember-1.1" not in (missed or [])
         assert profile.fallback_models == ("muse-ember-1.1",)

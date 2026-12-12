@@ -220,8 +220,8 @@ needed. CI runs the unit suite on Python 3.11, the local plugin validator, and `
 plugin stays stdlib-only; do not add third-party runtime dependencies.
 
 With the Hermes Agent 1.0.2 or 1.0.3 Python environment, run `python tests/check_hermes_picker.py`
-to check profile switching, catalog invalidation and write failures offline. The check uses
-temporary Hermes homes and synthetic catalogs.
+to check profile switching, relay discovery, catalog invalidation and write failures offline.
+The check uses temporary Hermes homes and synthetic catalogs.
 
 ## Support
 

@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import get_ident
 from urllib.parse import urlsplit
+from weakref import ReferenceType, ref
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +132,10 @@ class _CatalogTarget:
     key: str = field(repr=False)
 
 
+class _EndpointModels(list[str]):
+    """Weak-referenceable result shared by setup and relay discovery."""
+
+
 @dataclass(frozen=True)
 class _PickerMerge:
     """One fallback read for Hermes' synchronous merge, never inherited by a child task."""
@@ -138,6 +143,7 @@ class _PickerMerge:
     path: Path
     models: tuple[str, ...]
     owner: tuple[int, int]
+    result: ReferenceType[_EndpointModels] | None = None
 
 
 _MERGE_FALLBACK: ContextVar[_PickerMerge | None] = ContextVar("muse_merge", default=None)
@@ -337,7 +343,10 @@ if _HERMES_AVAILABLE:
             override = _MERGE_FALLBACK.get()
             if override is not None:
                 _MERGE_FALLBACK.set(None)
-                if target and target.path == override.path and override.owner == _picker_owner():
+                if (
+                    target and target.path == override.path and override.owner == _picker_owner()
+                    and (override.result is None or override.result() is not None)
+                ):
                     return override.models
             if not target:
                 return cold
@@ -410,6 +419,14 @@ if _HERMES_AVAILABLE:
                 _MERGE_FALLBACK.set(None)
                 return None  # The login or profile changed during discovery.
             models = model_catalog.chat_ids(live) if live is not None else None
+            if foreign and not native:
+                # Setup holds the result through its fallback merge. Hermes' relay
+                # copies the ids and drops the result without a merge. Do not let
+                # the pending override outlive that result, even on an empty probe.
+                result = _EndpointModels(models or ())
+                fallback = vars(self)["fallback_models"] if result else ()
+                _MERGE_FALLBACK.set(_PickerMerge(target.path, fallback, _picker_owner(), ref(result)))
+                return result
             if not target or not target.key or not api_key or not models:
                 return models
             if foreign:

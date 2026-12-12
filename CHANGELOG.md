@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The in-process model picker retains the last valid Muse catalog for the same login for up to
+  one hour when an unrelated `auth.json` write invalidates Hermes' cache
+  ([#23](https://github.com/TheStreamCode/hermes-muse-code/issues/23)).
 - The loopback wire adapter starts on first use instead of at import. Loading the plugin without
   running inference (the admission probe, `hermes plugins validate`, a linter) no longer binds a
   port, and `register()` no longer starts one either. Those probes exit immediately and used to

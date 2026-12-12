@@ -27,6 +27,8 @@ collection, linters) the module stays importable and registers nothing.
 import json
 import logging
 import os
+from contextvars import ContextVar
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,10 @@ DEFAULT_BASE_URL = "https://api.meta.ai/v1"
 # Only values written here are touched on refresh; an explicit user value wins.
 _ENV_KEY_OWNED: str | None = None
 
+# Hermes merges fallback_models immediately after a probe. A caller using a
+# different login or endpoint must not inherit the configured account's ids.
+_FOREIGN_PROBE = ContextVar("muse_foreign_probe", default=False)
+
 try:
     from providers import register_provider
     from providers.base import ProviderProfile
@@ -50,6 +56,8 @@ except ImportError:
     _HERMES_AVAILABLE = False
     _start_adapter = None
 else:
+    from . import model_catalog
+
     _HERMES_AVAILABLE = True
     try:
         from .muse_adapter import start_adapter as _start_adapter
@@ -115,6 +123,16 @@ def _explicit_env_key() -> str:
     except Exception:  # noqa: BLE001 - hook absent on older hosts or in a stub tree
         value = os.getenv(ENV_VAR, "")
     return (value or "").strip()
+
+
+def _catalog_target() -> tuple[Path, str]:
+    """Resolve the current login without refreshing the environment on a picker read."""
+    path = default_credentials_path()
+    key = _explicit_env_key()
+    if not key or key == _ENV_KEY_OWNED:
+        # A long-lived process can still have our old export after logout or a switch.
+        key = read_cached_key(path)
+    return Path(path + ".models.json"), key
 
 
 def _adapter_base_url() -> str:
@@ -247,11 +265,20 @@ if _HERMES_AVAILABLE:
     class MuseCodeSubscriptionProfile(ProviderProfile):
         """Meta Model API via the Muse Code subscription."""
 
-        # Dynamic discovery: admit every model id the live account catalog
-        # returns, except the endpoint families verified as non-chat
-        # (segmentation, image, voice). New chat models appear without a
-        # plugin update; only a brand-new non-chat family needs an entry here.
-        _NON_CHAT_PREFIXES = ("sam-", "muse-image-", "muse-voice-")
+        @property
+        def fallback_models(self) -> tuple[str, ...]:
+            # Desktop reads this field without calling fetch_models on a cache
+            # miss. Re-read it so another process's refresh is visible too.
+            cold = vars(self)["fallback_models"]
+            if _FOREIGN_PROBE.get():
+                return cold
+            return model_catalog.load(*_catalog_target()) or cold
+
+        @fallback_models.setter
+        def fallback_models(self, models: tuple[str, ...]) -> None:
+            # Keep the dataclass field static in vars(): Hermes serializes it
+            # once for isolated plugin hosts, independently of the active login.
+            vars(self)["fallback_models"] = models
 
         def runtime_base_url(
             self, *, api_key: str, default: str, env_url: str
@@ -295,6 +322,9 @@ if _HERMES_AVAILABLE:
             timeout: float = 8.0,
         ) -> list[str] | None:
             _ensure_subscription_key()
+            path, key = _catalog_target()
+            native = not base_url or base_url in (self.base_url, DEFAULT_BASE_URL)
+            _FOREIGN_PROBE.set(not (native and key and key == api_key))
             # Discovery is a GET, which the adapter relays untouched, and Meta
             # serves /v1/models directly (verified with a subscription key), so
             # it does not need the loopback hop or a port binding.
@@ -303,11 +333,12 @@ if _HERMES_AVAILABLE:
             )
             if live is None:
                 return None
-            return [
-                m
-                for m in live
-                if not any(m.startswith(p) for p in self._NON_CHAT_PREFIXES)
-            ]
+            models = model_catalog.chat_ids(live)
+            if models and not _FOREIGN_PROBE.get():
+                if (path, key) != _catalog_target():
+                    return None  # The login changed while the request was in flight.
+                model_catalog.save(path, key, models)
+            return models
 
         def build_api_kwargs_extras(
             self,
@@ -346,11 +377,7 @@ if _HERMES_AVAILABLE:
         # default_aux_model intentionally unset (= main model): the bundled
         # profile's contributor-tier default would silently opt background
         # compression into data training.
-        # Static fallback mirroring the chat ids GET /v1/models returns on a
-        # standard subscription. When the live catalog probe cannot run in a
-        # process, the picker shows only these ids, so any subscription model
-        # missing here is unselectable there; when the probe succeeds, Hermes
-        # prepends this curated list ahead of the live results.
+        # Cold start only: no recent catalog for this login.
         # muse-wonder-full-1.0 (Power/Maximum tier) is excluded so the
         # fallback never advertises a model most subscribers cannot use.
         fallback_models=(

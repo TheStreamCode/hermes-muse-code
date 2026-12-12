@@ -122,8 +122,9 @@ The file contains model ids, a timestamp and an integrity tag tied to the active
 no key, email or account id. A key change, logout or one hour of age makes a snapshot unusable.
 Expiry does not delete the file. You can delete it without signing out.
 
-A complete, non-empty discovery replaces the snapshot. If the file cannot be replaced, the
-running process keeps the new list in memory for up to one hour. Other processes can still
+A complete, non-empty discovery replaces the snapshot. When saves overlap in the same plugin
+instance, the newer snapshot takes precedence. If the file cannot be replaced, the running
+process keeps the new list in memory for up to one hour. Other processes can still
 see the previous file until it expires or a refresh succeeds. If Hermes passes the plugin a
 list with malformed ids, the picker keeps usable live models without replacing the snapshot.
 Hermes discards rows without an `id` before the plugin sees them. A failed refresh does not

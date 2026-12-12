@@ -16,6 +16,7 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -806,6 +807,41 @@ def test_unsaved_catalog_obeys_account_expiry_and_later_disk_refresh(catalog, mo
     assert profile.fallback_models == ("muse-latest",)
     clock.now += 3600
     assert profile.fallback_models == cold
+
+
+@pytest.mark.parametrize("newer_persisted", [True, False], ids=["disk", "memory"])
+def test_slow_catalog_writer_cannot_undo_a_newer_downgrade(catalog, monkeypatch, newer_persisted):
+    store, snapshot = catalog.plugin.model_catalog, catalog.snapshot
+    started, resume = Event(), Event()
+
+    def timestamp():
+        # Pause the first save after it takes its timestamp. The next discovery
+        # removes a model and finishes publishing before the first can continue.
+        if not started.is_set():
+            started.set()
+            assert resume.wait(timeout=5)
+            return 100
+        return 101
+
+    monkeypatch.setattr(store, "time", types.SimpleNamespace(time=timestamp))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        older = pool.submit(store.save, snapshot, "fixture-a", ["muse-basic", "muse-removed"])
+        try:
+            assert started.wait(timeout=5)
+            if newer_persisted:
+                store.save(snapshot, "fixture-a", ["muse-basic"])
+            else:
+                with patch.object(Path, "replace", side_effect=PermissionError):
+                    store.save(snapshot, "fixture-a", ["muse-basic"])
+        finally:
+            resume.set()
+        older.result()
+
+    assert catalog.profile.fallback_models == ("muse-basic",)
+    if newer_persisted:
+        assert json.loads(snapshot.read_text())["models"] == ["muse-basic"]
+    else:
+        assert not snapshot.exists()
 
 
 def test_concurrent_catalog_writers_publish_only_complete_lists(catalog):

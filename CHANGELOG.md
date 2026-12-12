@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Keep the picker catalog separate for profiles sharing a process. After a relay lookup with
   another login, the first local picker read still shows the configured account's models.
+- Prevent a slower catalog save in the same plugin instance from restoring models removed by
+  a newer discovery, even when the newer snapshot is only available in memory.
 - Keep newly discovered models in memory if a snapshot write fails, so a previous catalog cannot
   restore removed models in that process. Preserve usable live ids in partially malformed responses.
 - The in-process model picker retains the last valid Muse catalog for the same login for up to

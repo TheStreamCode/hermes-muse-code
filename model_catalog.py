@@ -15,7 +15,8 @@ _CACHE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,255}")
 _NON_CHAT_PREFIXES = ("sam-", "muse-image-", "muse-voice-")
 # Only failed writes need a memory fallback. Keep signed snapshots, never keys.
 _pending: dict[Path, tuple[dict, ...]] = {}
-_lock = Lock()
+_pending_lock = Lock()
+_write_lock = Lock()
 
 
 def chat_ids(models: object) -> list[str]:
@@ -72,15 +73,19 @@ def _valid(snapshot: dict, key: str) -> bool:
         return False
 
 
+def _latest(path: Path, key: str) -> dict:
+    with _pending_lock:
+        pending = _pending.get(path, ())
+    snapshots = (*pending, _read(path))
+    return max((s for s in snapshots if _valid(s, key)), key=lambda s: s["saved"], default={})
+
+
 def load(path: Path, key: str) -> tuple[str, ...]:
     if not key:
         return ()
     # Hermes prepends the fallback to a live response. If replacement failed,
     # an older file must not add models that the new response just removed.
-    with _lock:
-        pending = _pending.get(path, ())
-    snapshots = (*pending, _read(path))
-    latest = max((s for s in snapshots if _valid(s, key)), key=lambda s: s["saved"], default={})
+    latest = _latest(path, key)
     return tuple(chat_ids(latest.get("models", [])))
 
 
@@ -103,14 +108,8 @@ def _replace(path: Path, snapshot: dict) -> bool:
     return True
 
 
-def save(path: Path, key: str, models: list[str]) -> None:
-    """Keep the latest complete catalog per login, even on a read-only home."""
-    if not key or not models or not cacheable(models):
-        return
-    snapshot = {"saved": time.time(), "models": list(models)}
-    snapshot["tag"] = _tag(key, snapshot)
-    persisted = _replace(path, snapshot)
-    with _lock:
+def _update_pending(path: Path, key: str, snapshot: dict | None) -> None:
+    with _pending_lock:
         # A login switch can reuse the same path. Replace only this login's
         # pending entry and expire old entries without retaining an account id.
         now = time.time()
@@ -118,9 +117,25 @@ def save(path: Path, key: str, models: list[str]) -> None:
             s for s in _pending.get(path, ())
             if now - _TTL < s["saved"] <= now and not _valid(s, key)
         )
-        if not persisted:
+        if snapshot is not None:
             remaining += (snapshot,)
         if remaining:
             _pending[path] = remaining
         else:
             _pending.pop(path, None)
+
+
+def save(path: Path, key: str, models: list[str]) -> None:
+    """Keep the latest complete catalog per login, even on a read-only home."""
+    if not key or not models or not cacheable(models):
+        return
+    snapshot = {"saved": time.time(), "models": list(models)}
+    snapshot["tag"] = _tag(key, snapshot)
+    # Serialize the freshness check and both publication paths. Picker reads
+    # never take this lock, so a slow write cannot stall the Desktop picker.
+    with _write_lock:
+        latest = _latest(path, key)
+        if latest and latest["saved"] > snapshot["saved"]:
+            return
+        persisted = _replace(path, snapshot)
+        _update_pending(path, key, None if persisted else snapshot)

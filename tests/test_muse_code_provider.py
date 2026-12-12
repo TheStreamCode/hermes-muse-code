@@ -12,6 +12,7 @@ import re
 import sys
 import types
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -487,6 +488,143 @@ def test_fetch_models_admits_live_catalog_dynamically(tmp_path, monkeypatch):
         type(profile).__mro__[1], "fetch_models", return_value=None
     ):
         assert profile.fetch_models(api_key="k") is None
+
+
+@pytest.fixture
+def catalog(tmp_path, monkeypatch):
+    login = tmp_path / "login.json"
+    login.write_text(json.dumps({"apiKey": "fixture-a"}))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(login))
+    plugin, registered = _load_plugin()
+    return plugin, registered["muse-code"], login, tmp_path / "login.json.models.json"
+
+
+def _discover(profile, rows, key="fixture-a", base_url=None):
+    with patch.object(type(profile).__mro__[1], "fetch_models", return_value=rows):
+        return profile.fetch_models(api_key=key, base_url=base_url)
+
+
+def test_picker_reads_latest_catalog_across_plugin_instances(catalog):
+    _, profile, login, snapshot = catalog
+    cold = profile.fallback_models
+    live = [*cold, "muse-ember-1.1", "muse-wonder-full-1.0", "muse-wonder-full-1.0-contributor"]
+    assert _discover(profile, [*live, "muse-image-1", "sam-test", "muse-voice-1", live[0]]) == live
+    assert list(profile.fallback_models) == live
+    data = json.loads(snapshot.read_text())
+    assert set(data) == {"saved", "models", "tag"}
+    assert data["models"] == live
+    assert "fixture-a" not in snapshot.read_text()
+    assert json.loads(login.read_text()) == {"apiKey": "fixture-a"}
+
+    _, other = _load_plugin()
+    reader = other["muse-code"]
+    assert list(reader.fallback_models) == live
+    # A downgrade replaces the old discovery, including ids in the cold list.
+    _discover(profile, ["muse-spark-1.3"])
+    assert reader.fallback_models == ("muse-spark-1.3",)
+
+
+@pytest.mark.parametrize("rows", [None, [], ["sam-test"], ["muse-test", None], ["bad\nid"]])
+def test_unsuccessful_discovery_preserves_last_good_catalog(catalog, rows):
+    _, profile, _, snapshot = catalog
+    _discover(profile, ["muse-ember-1.1"])
+    before = snapshot.read_bytes()
+    assert not _discover(profile, rows)
+    assert snapshot.read_bytes() == before
+    assert profile.fallback_models == ("muse-ember-1.1",)
+
+
+def test_picker_isolates_account_changes_logout_and_explicit_overrides(catalog, monkeypatch):
+    _, profile, login, _ = catalog
+    cold = profile.fallback_models
+    _discover(profile, ["muse-wonder-full-1.0"])
+    login.write_text(json.dumps({"apiKey": "fixture-b"}))
+    assert profile.fallback_models == cold
+    _discover(profile, ["muse-ember-1.0"], key="fixture-b")
+    assert profile.fallback_models == ("muse-ember-1.0",)
+    login.unlink()
+    assert profile.fallback_models == cold
+    monkeypatch.setenv("MUSE_CODE_SUB_TOKEN", "fixture-c")
+    assert profile.fallback_models == cold
+    _discover(profile, ["muse-ember-1.1"], key="fixture-c")
+    assert profile.fallback_models == ("muse-ember-1.1",)
+    monkeypatch.delenv("MUSE_CODE_SUB_TOKEN")
+    assert profile.fallback_models == cold
+
+
+def test_unrelated_discovery_cannot_seed_the_picker(catalog):
+    _, profile, _, snapshot = catalog
+    _discover(profile, ["muse-other"], key="fixture-other")
+    _discover(profile, ["muse-other"], base_url="https://other.invalid/v1")
+    assert not snapshot.exists()
+
+
+def test_foreign_catalog_does_not_mix_with_local_picker(catalog):
+    _, profile, _, _ = catalog
+    cold = profile.fallback_models
+    _discover(profile, ["muse-ember-1.1"])
+
+    def other_picker():
+        _discover(profile, ["muse-other"], key="fixture-b")
+        return profile.fallback_models
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(other_picker).result() == cold
+    assert profile.fallback_models == ("muse-ember-1.1",)
+    assert other_picker() == cold
+    assert not _discover(profile, None)
+    assert profile.fallback_models == ("muse-ember-1.1",)
+
+
+def test_login_switch_during_discovery_discards_old_result(catalog):
+    _, profile, login, snapshot = catalog
+
+    def switch_login(**kwargs):
+        login.write_text(json.dumps({"apiKey": "fixture-b"}))
+        return ["muse-ember-1.1"]
+
+    with patch.object(type(profile).__mro__[1], "fetch_models", side_effect=switch_login):
+        assert profile.fetch_models(api_key="fixture-a") is None
+    assert not snapshot.exists()
+
+
+def test_catalog_expiry_and_corruption_restore_cold_list(catalog, monkeypatch):
+    plugin, profile, _, snapshot = catalog
+    cold = profile.fallback_models
+    clock = 100_000
+    monkeypatch.setattr(plugin.model_catalog.time, "time", lambda: clock)
+    _discover(profile, ["muse-ember-1.1"])
+    clock += 3599
+    assert profile.fallback_models == ("muse-ember-1.1",)
+    clock += 1
+    assert profile.fallback_models == cold
+    clock -= 3600
+    snapshot.write_text(snapshot.read_text().replace("ember", "other"))
+    assert profile.fallback_models == cold
+    for bad in (b"{", b"[]", b"\xff", b'{"tag":"invalid"}'):
+        snapshot.write_bytes(bad)
+        assert profile.fallback_models == cold
+
+
+def test_failed_catalog_replace_keeps_old_file_and_cleans_up(catalog):
+    _, profile, login, snapshot = catalog
+    _discover(profile, ["muse-ember-1.1"])
+    before = snapshot.read_bytes()
+    with patch.object(Path, "replace", side_effect=PermissionError):
+        assert _discover(profile, ["muse-test"]) == ["muse-test"]
+    assert snapshot.read_bytes() == before
+    assert set(snapshot.parent.iterdir()) == {login, snapshot}
+
+
+def test_concurrent_catalog_writers_publish_only_complete_lists(catalog):
+    plugin, _, login, snapshot = catalog
+    versions = [[f"muse-{n}", f"muse-{n}-contributor"] for n in range(12)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [pool.submit(plugin.model_catalog.save, snapshot, "fixture-a", ids) for ids in versions]
+        for job in jobs:
+            job.result()
+    assert list(plugin.model_catalog.load(snapshot, "fixture-a")) in versions
+    assert set(snapshot.parent.iterdir()) == {login, snapshot}
 
 
 def test_register_entry_point_is_probe_safe(tmp_path, monkeypatch):

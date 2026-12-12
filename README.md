@@ -59,13 +59,12 @@ rate-limited and the plugin never re-mints on its own.
   the reshaping. Rules are pinned in [ADAPTER_CONTRACT.md](ADAPTER_CONTRACT.md).
 - Owns the Meta device-code login (RFC 8628): explicit, user-driven authentication with no
   third-party CLI.
-- Serves every model id from your live account catalog except the verified non-chat endpoint
-  families (`sam-*`, `muse-image-*`, `muse-voice-*`), so new models appear with no plugin
-  update.
-- Ships a static fallback list for processes where the live catalog probe cannot run (for
-  example a worker without a readable login cache). Hermes merges it with the live results and
-  deduplicates, so the same ids appear either way. `muse-wonder-full-1.0` (Power/Maximum tier) is
-  deliberately absent, so the fallback never advertises a model most subscriptions cannot use.
+- Discovers models from the live account catalog. In addition to Hermes' chat filters, the plugin
+  excludes the known non-chat families `sam-*`, `muse-image-*` and `muse-voice-*`.
+- Keeps the last successful catalog for the current login for one hour. In the default
+  `in_process` mode, the picker can still show account-specific models such as Muse Ember and
+  Wonder Full while Hermes refreshes its own cache. Without a usable snapshot, the picker falls
+  back to seven standard models.
 - Exports the cached key as `MUSE_CODE_SUB_TOKEN`, refreshed on cache changes; an explicit value
   always wins.
 - Runs stdlib-only: no runtime dependencies beyond the Hermes host.
@@ -112,7 +111,26 @@ choice is the account holder's. The plugin never selects one on its own: backgro
 generation, compression) runs on whatever model you picked, so picking a contributor model
 extends that consent to those calls too. Pick the plain id when you want the standard tier.
 
+### Model catalog cache
+
+The plugin appends `.models.json` to the login cache path (by default
+`$HERMES_HOME/muse-code-sub.json.models.json`). This separate file contains model ids, a timestamp
+and an integrity tag tied to the active key. It contains no key, email or account id. The plugin
+ignores the file after a key change, when no key is available, or after one hour. Expiry does not
+delete the file. You can delete it at any time without signing out.
+
+Each successful, non-empty discovery replaces the snapshot. A failed refresh does not extend its
+lifetime. The snapshot only affects the picker; the service determines model access.
+
 ## Troubleshooting
+
+### Account-specific models disappear from the picker
+
+Use **Refresh models** once after updating the plugin or switching accounts to populate the
+snapshot. A write to Hermes' `auth.json` can invalidate its catalog even when the Muse login
+has not changed. The in-process picker reads the snapshot locally without waiting for a probe.
+With `plugins.isolation: host`, Hermes 1.0.2 copies the static fallback at plugin discovery.
+That picker can still show only the seven standard models until Hermes refreshes its catalog.
 
 ### The provider shows as unconfigured
 
@@ -193,6 +211,9 @@ ruff check .
 The hermetic unit suite stubs Hermes imports and mocks network calls, so no Meta account is
 needed. CI runs the unit suite on Python 3.11, the local plugin validator, and `ruff`. The
 plugin stays stdlib-only; do not add third-party runtime dependencies.
+
+With the Hermes Agent 1.0.2 Python environment, run `python tests/check_hermes_picker.py` for
+the offline picker regression check. It uses a temporary Hermes home and a synthetic catalog.
 
 ## Support
 

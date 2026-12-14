@@ -392,6 +392,33 @@ if _HERMES_AVAILABLE:
                 return None
             return cached, "muse-code-sub"
 
+        def seed_pool_credentials(
+            self, *, suppressed_sources: frozenset[str], explicitly_configured: bool
+        ) -> list[dict] | None:
+            """Seed the credential pool row with THIS process's loopback adapter URL.
+
+            Hermes resolves a provider through its credential pool before it ever
+            calls ``runtime_base_url()``; a row seeded with the static
+            ``api.meta.ai`` base URL wins over the hook, sends requests direct and
+            Meta answers 403 ``client_attestation_denied``. Overriding this hook
+            replaces the generic env seeding so the row carries the adapter URL
+            started here (idempotent per process).
+            """
+            source = f"env:{ENV_VAR}"
+            if source in suppressed_sources:
+                return []
+            key = _explicit_env_key() or read_cached_key()
+            if not key:
+                return []
+            return [
+                {
+                    "source": source,
+                    "access_token": key,
+                    "base_url": _adapter_base_url(),
+                    "label": ENV_VAR,
+                }
+            ]
+
         def fetch_models(
             self,
             *,

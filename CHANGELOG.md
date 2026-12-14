@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.6] - 2026-12-14
+
+### Fixed
+
+- The credential pool no longer bypasses the loopback adapter. Hermes resolves an api-key provider
+  through its credential pool before it calls `runtime_base_url()`, and the env-seeded row carried
+  the static `https://api.meta.ai/v1`, so on 0.6.5 a fresh process sent requests straight to Meta
+  and got 403 `client_attestation_denied` on colliding tool names. `seed_pool_credentials()` now
+  seeds the `env:MUSE_CODE_SUB_TOKEN` row with this process' adapter URL; a suppressed source
+  returns no row and a bind failure keeps the direct endpoint. Reported and fixed by
+  [@brandonkchow](https://github.com/brandonkchow) in
+  [#29](https://github.com/TheStreamCode/hermes-muse-code/pull/29).
+
 ## [0.6.5] - 2026-12-13
 
 ### Fixed

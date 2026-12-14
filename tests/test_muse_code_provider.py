@@ -341,6 +341,102 @@ def test_repeated_imports_reuse_one_adapter(tmp_path, monkeypatch):
     assert first["muse-code"].base_url == second["muse-code"].base_url
 
 
+def test_seed_pool_credentials_rows_carry_the_live_adapter_base_url(tmp_path, monkeypatch):
+    """The pool row must route through this process' loopback adapter, not the static endpoint.
+
+    Hermes resolves an api-key provider through its credential pool before it calls
+    ``runtime_base_url()``; a row seeded with the registry URL bypasses the adapter and
+    Meta answers 403 ``client_attestation_denied`` on colliding tool names.
+    """
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"apiKey": "LLM|cached"}))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
+    _, registered = _load_plugin()
+    profile = registered["muse-code"]
+    rows = profile.seed_pool_credentials(
+        suppressed_sources=frozenset(), explicitly_configured=False
+    )
+    assert rows is not None and len(rows) == 1
+    row = rows[0]
+    assert row["source"] == "env:MUSE_CODE_SUB_TOKEN"
+    assert row["label"] == "MUSE_CODE_SUB_TOKEN"
+    assert row["access_token"] == "LLM|cached"
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/v1", row["base_url"])
+    resolved = profile.runtime_base_url(
+        api_key="LLM|cached", default="https://api.meta.ai/v1", env_url=""
+    )
+    assert row["base_url"] == resolved == profile.base_url
+
+
+def test_seed_pool_credentials_honours_suppression(tmp_path, monkeypatch):
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"apiKey": "LLM|cached"}))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
+    _, registered = _load_plugin()
+    assert (
+        registered["muse-code"].seed_pool_credentials(
+            suppressed_sources=frozenset({"env:MUSE_CODE_SUB_TOKEN"}),
+            explicitly_configured=False,
+        )
+        == []
+    )
+
+
+def test_seed_pool_credentials_is_a_miss_without_a_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "absent.json"))
+    _, registered = _load_plugin()
+    assert (
+        registered["muse-code"].seed_pool_credentials(
+            suppressed_sources=frozenset(), explicitly_configured=False
+        )
+        == []
+    )
+
+
+def test_seed_pool_credentials_uses_an_explicit_env_key(tmp_path, monkeypatch):
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"apiKey": "LLM|cached"}))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
+    _, registered = _load_plugin(env={"MUSE_CODE_SUB_TOKEN": "LLM|pinned"})
+    rows = registered["muse-code"].seed_pool_credentials(
+        suppressed_sources=frozenset(), explicitly_configured=False
+    )
+    assert rows is not None
+    assert [row["access_token"] for row in rows] == ["LLM|pinned"]
+    assert rows[0]["source"] == "env:MUSE_CODE_SUB_TOKEN"
+
+
+def test_seed_pool_credentials_falls_back_when_no_loopback_port_binds(
+    tmp_path, monkeypatch
+):
+    """A bind failure keeps the direct endpoint in the row, as runtime_base_url() does."""
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"apiKey": "LLM|cached"}))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
+    submodule = "_hermes_test_muse_code.muse_adapter"
+    real = sys.modules.get(submodule)
+    fake = types.ModuleType(submodule)
+
+    def unavailable(**kwargs):
+        raise OSError("no loopback port available")
+
+    fake.start_adapter = unavailable
+    sys.modules[submodule] = fake
+    try:
+        _, registered = _load_plugin()
+    finally:
+        if real is None:
+            sys.modules.pop(submodule, None)
+        else:
+            sys.modules[submodule] = real
+    rows = registered["muse-code"].seed_pool_credentials(
+        suppressed_sources=frozenset(), explicitly_configured=False
+    )
+    assert rows is not None and len(rows) == 1
+    assert rows[0]["base_url"] == "https://api.meta.ai/v1"
+    assert rows[0]["access_token"] == "LLM|cached"
+
+
 def test_cache_change_refreshes_owned_env(tmp_path, monkeypatch):
     cache = tmp_path / "cache.json"
     cache.write_text(json.dumps({"apiKey": "LLM|first"}))

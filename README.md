@@ -232,6 +232,13 @@ provider belong to the
 [Hermes Agent project](https://github.com/NousResearch/hermes-agent/issues). The plugin cannot
 obtain, restore, or protect a Meta account, subscription, or credential.
 
+## Other Muse Code integrations
+
+The same subscription sign-in is also available in
+[Muse Code for DeepSeek Harness](https://github.com/TheStreamCode/dsh-muse-code),
+[Muse Spark for OpenClaw](https://github.com/TheStreamCode/openclaw-muse-code) and
+[Muse Code Auth for opencode](https://github.com/TheStreamCode/opencode-muse-auth).
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Pull requests must pass the required CI checks.
